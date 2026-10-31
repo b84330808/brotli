@@ -364,7 +364,8 @@ static BROTLI_INLINE brotli_reg_t DecodeSymbol(brotli_reg_t bits,
                                                BrotliBitReader* br) {
   BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(table);
   BROTLI_HC_ADJUST_TABLE_INDEX(table, bits & HUFFMAN_TABLE_MASK);
-  if (BROTLI_HC_FAST_LOAD_BITS(table) > HUFFMAN_TABLE_BITS) {
+  if (BROTLI_PREDICT_FALSE(
+          BROTLI_HC_FAST_LOAD_BITS(table) > HUFFMAN_TABLE_BITS)) {
     brotli_reg_t nbits = BROTLI_HC_FAST_LOAD_BITS(table) - HUFFMAN_TABLE_BITS;
     BrotliDropBits(br, HUFFMAN_TABLE_BITS);
     BROTLI_HC_ADJUST_TABLE_INDEX(table,
@@ -434,88 +435,79 @@ static BROTLI_INLINE BROTLI_BOOL SafeReadSymbol(
   return SafeDecodeSymbol(table, br, result);
 }
 
-/* Makes a look-up in first level Huffman table. Peeks 8 bits. */
-static BROTLI_INLINE void PreloadSymbol(int safe,
-                                        const HuffmanCode* table,
-                                        BrotliBitReader* br,
-                                        brotli_reg_t* bits,
-                                        brotli_reg_t* value) {
-  if (safe) {
-    return;
-  }
+/* Reads and decodes the next Huffman code from bit-stream.
+   Uses 8-bit window refill for single-level lookup (<= 8 bits) and only
+   refills 16 bits on second-level subtable lookup (> 8 bits). */
+static BROTLI_INLINE brotli_reg_t ReadSymbolFast(
+    const HuffmanCode* BROTLI_RESTRICT table,
+    BrotliBitReader* BROTLI_RESTRICT br) {
+  brotli_reg_t bits;
   BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(table);
-  BROTLI_HC_ADJUST_TABLE_INDEX(table, BrotliGetBits(br, HUFFMAN_TABLE_BITS));
-  *bits = BROTLI_HC_FAST_LOAD_BITS(table);
-  *value = BROTLI_HC_FAST_LOAD_VALUE(table);
-}
-
-/* Decodes the next Huffman code using data prepared by PreloadSymbol.
-   Reads 0 - 15 bits. Also peeks 8 following bits. */
-static BROTLI_INLINE brotli_reg_t ReadPreloadedSymbol(const HuffmanCode* table,
-                                                  BrotliBitReader* br,
-                                                  brotli_reg_t* bits,
-                                                  brotli_reg_t* value) {
-  brotli_reg_t result = *value;
-  if (BROTLI_PREDICT_FALSE(*bits > HUFFMAN_TABLE_BITS)) {
+  BrotliFillBitWindow(br, HUFFMAN_TABLE_BITS);
+  BROTLI_HC_ADJUST_TABLE_INDEX(
+      table, BrotliGetBitsUnmasked(br) & HUFFMAN_TABLE_MASK);
+  bits = BROTLI_HC_FAST_LOAD_BITS(table);
+  if (BROTLI_PREDICT_FALSE(bits > HUFFMAN_TABLE_BITS)) {
     brotli_reg_t val = BrotliGet16BitsUnmasked(br);
-    const HuffmanCode* ext = table + (val & HUFFMAN_TABLE_MASK) + *value;
-    brotli_reg_t mask = BitMask((*bits - HUFFMAN_TABLE_BITS));
-    BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(ext);
+    brotli_reg_t mask = BitMask(bits - HUFFMAN_TABLE_BITS);
     BrotliDropBits(br, HUFFMAN_TABLE_BITS);
-    BROTLI_HC_ADJUST_TABLE_INDEX(ext, (val >> HUFFMAN_TABLE_BITS) & mask);
-    BrotliDropBits(br, BROTLI_HC_FAST_LOAD_BITS(ext));
-    result = BROTLI_HC_FAST_LOAD_VALUE(ext);
-  } else {
-    BrotliDropBits(br, *bits);
+    BROTLI_HC_ADJUST_TABLE_INDEX(
+        table,
+        BROTLI_HC_FAST_LOAD_VALUE(table) +
+            ((val >> HUFFMAN_TABLE_BITS) & mask));
+    BrotliDropBits(br, BROTLI_HC_FAST_LOAD_BITS(table));
+    return BROTLI_HC_FAST_LOAD_VALUE(table);
   }
-  PreloadSymbol(0, table, br, bits, value);
-  return result;
+  BrotliDropBits(br, bits);
+  return BROTLI_HC_FAST_LOAD_VALUE(table);
 }
 
 /* Reads up to limit symbols from br and copies them into ringbuffer,
    starting from pos. Caller must ensure that there is enough space
    for the write. Returns the amount of symbols actually copied. */
-static BROTLI_INLINE int BrotliCopyPreloadedSymbolsToU8(const HuffmanCode* table,
-                                                        BrotliBitReader* br,
-                                                        brotli_reg_t* bits,
-                                                        brotli_reg_t* value,
-                                                        uint8_t* ringbuffer,
-                                                        int pos,
-                                                        const int limit) {
-  const int kMaximalOverread = 4;
+static BROTLI_INLINE int BrotliCopySymbolsToU8(
+    const HuffmanCode* BROTLI_RESTRICT table,
+    BrotliBitReader* BROTLI_RESTRICT br,
+    uint8_t* BROTLI_RESTRICT ringbuffer,
+    int pos,
+    const int limit) {
   int pos_limit = limit;
-  int copies = 0;
-  /* Calculate range where CheckInputAmount is always true.
-     Start with the number of bytes we can read. */
-  int64_t new_lim = br->guard_in - br->next_in;
-  /* Convert to bits, since symbols use variable number of bits. */
-  new_lim *= 8;
-  /* At most 15 bits per symbol, so this is safe. */
-  new_lim /= 15;
-  if ((new_lim - kMaximalOverread) <= limit) {
-    // Safe cast, since new_lim is already < num_steps
-    pos_limit = (int)(new_lim - kMaximalOverread);
-  }
-  if (pos_limit < 0) {
-    pos_limit = 0;
+  int copies;
+  BrotliBitReader local_br = *br;
+  int64_t avail_bytes = local_br.guard_in - local_br.next_in;
+  if (BROTLI_PREDICT_FALSE(avail_bytes < (int64_t)limit * 2 + 8)) {
+    const int kMaximalOverread = 4;
+    /* Calculate range where CheckInputAmount is always true.
+       Start with the number of bytes we can read. */
+    int64_t new_lim = (avail_bytes * 8) / 15;
+    if ((new_lim - kMaximalOverread) <= limit) {
+      /* Safe cast, since new_lim - kMaximalOverread <= limit. */
+      pos_limit = (int)(new_lim - kMaximalOverread);
+    }
+    if (pos_limit < 0) {
+      pos_limit = 0;
+    }
   }
   copies = pos_limit;
   pos_limit += pos;
   /* Fast path, caller made sure it is safe to write,
      we verified that is is safe to read. */
   for (; pos < pos_limit; pos++) {
-    BROTLI_DCHECK(BrotliCheckInputAmount(br));
-    ringbuffer[pos] = (uint8_t)ReadPreloadedSymbol(table, br, bits, value);
+    BROTLI_DCHECK(BrotliCheckInputAmount(&local_br));
+    ringbuffer[pos] = (uint8_t)ReadSymbolFast(table, &local_br);
     BROTLI_LOG_ARRAY_INDEX(ringbuffer, pos);
   }
   /* Do the remainder, caller made sure it is safe to write,
      we need to bverify that it is safe to read. */
-  while (BrotliCheckInputAmount(br) && copies < limit) {
-    ringbuffer[pos] = (uint8_t)ReadPreloadedSymbol(table, br, bits, value);
-    BROTLI_LOG_ARRAY_INDEX(ringbuffer, pos);
-    pos++;
-    copies++;
+  if (BROTLI_PREDICT_FALSE(copies < limit)) {
+    while (BrotliCheckInputAmount(&local_br) && copies < limit) {
+      ringbuffer[pos] = (uint8_t)ReadSymbolFast(table, &local_br);
+      BROTLI_LOG_ARRAY_INDEX(ringbuffer, pos);
+      pos++;
+      copies++;
+    }
   }
+  *br = local_br;
   return copies;
 }
 
@@ -652,23 +644,26 @@ static BROTLI_INLINE void ProcessRepeatedCodeLength(brotli_reg_t code_len,
 static BrotliDecoderErrorCode ReadSymbolCodeLengths(
     brotli_reg_t alphabet_size, BrotliDecoderState* s) {
   BrotliBitReader* br = &s->br;
+  BrotliBitReader local_br;
   BrotliMetablockHeaderArena* h = &s->arena.header;
   brotli_reg_t symbol = h->symbol;
   brotli_reg_t repeat = h->repeat;
   brotli_reg_t space = h->space;
   brotli_reg_t prev_code_len = h->prev_code_len;
   brotli_reg_t repeat_code_len = h->repeat_code_len;
-  uint16_t* symbol_lists = h->symbol_lists;
-  uint16_t* code_length_histo = h->code_length_histo;
-  int* next_symbol = h->next_symbol;
+  uint16_t* BROTLI_RESTRICT symbol_lists = h->symbol_lists;
+  uint16_t* BROTLI_RESTRICT code_length_histo = h->code_length_histo;
+  int* BROTLI_RESTRICT next_symbol = h->next_symbol;
   if (!BrotliWarmupBitReader(br)) {
     return BROTLI_DECODER_NEEDS_MORE_INPUT;
   }
+  local_br = *br;
   while (symbol < alphabet_size && space > 0) {
     const HuffmanCode* p = h->table;
     brotli_reg_t code_len;
     BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(p);
-    if (!BrotliCheckInputAmount(br)) {
+    if (BROTLI_PREDICT_FALSE(!BrotliCheckInputAmount(&local_br))) {
+      *br = local_br;
       h->symbol = symbol;
       h->repeat = repeat;
       h->prev_code_len = prev_code_len;
@@ -676,10 +671,10 @@ static BrotliDecoderErrorCode ReadSymbolCodeLengths(
       h->space = space;
       return BROTLI_DECODER_NEEDS_MORE_INPUT;
     }
-    BrotliFillBitWindow16(br);
-    BROTLI_HC_ADJUST_TABLE_INDEX(p, BrotliGetBitsUnmasked(br) &
+    BrotliFillBitWindow(&local_br, 8);
+    BROTLI_HC_ADJUST_TABLE_INDEX(p, BrotliGetBitsUnmasked(&local_br) &
         BitMask(BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH));
-    BrotliDropBits(br, BROTLI_HC_FAST_LOAD_BITS(p));  /* Use 1..5 bits. */
+    BrotliDropBits(&local_br, BROTLI_HC_FAST_LOAD_BITS(p));  /* Use 1..5 bits. */
     code_len = BROTLI_HC_FAST_LOAD_VALUE(p);  /* code_len == 0..17 */
     if (code_len < BROTLI_REPEAT_PREVIOUS_CODE_LENGTH) {
       ProcessSingleCodeLength(code_len, &symbol, &repeat, &space,
@@ -688,13 +683,14 @@ static BrotliDecoderErrorCode ReadSymbolCodeLengths(
       brotli_reg_t extra_bits =
           (code_len == BROTLI_REPEAT_PREVIOUS_CODE_LENGTH) ? 2 : 3;
       brotli_reg_t repeat_delta =
-          BrotliGetBitsUnmasked(br) & BitMask(extra_bits);
-      BrotliDropBits(br, extra_bits);
+          BrotliGetBitsUnmasked(&local_br) & BitMask(extra_bits);
+      BrotliDropBits(&local_br, extra_bits);
       ProcessRepeatedCodeLength(code_len, repeat_delta, alphabet_size,
           &symbol, &repeat, &space, &prev_code_len, &repeat_code_len,
           symbol_lists, code_length_histo, next_symbol);
     }
   }
+  *br = local_br;
   h->space = space;
   return BROTLI_DECODER_SUCCESS;
 }
@@ -1309,7 +1305,6 @@ static BROTLI_INLINE BrotliDecoderErrorCode DecodeDistanceBlockSwitchInternal(
   }
   s->dist_context_map_slice = s->dist_context_map +
       (s->block_type_rb[5] << BROTLI_DISTANCE_CONTEXT_BITS);
-  s->dist_htree_index = s->dist_context_map_slice[s->distance_context];
   return BROTLI_DECODER_SUCCESS;
 }
 
@@ -1873,7 +1868,8 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
   brotli_reg_t code;
   brotli_reg_t bits;
   BrotliBitReaderState memento;
-  HuffmanCode* distance_tree = s->distance_hgroup.htrees[s->dist_htree_index];
+  HuffmanCode* distance_tree = s->distance_hgroup.htrees[
+      s->dist_context_map_slice[s->distance_context]];
   if (!safe) {
     code = ReadSymbol(distance_tree, br);
   } else {
@@ -1885,8 +1881,8 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
   --s->block_length[2];
   /* Convert the distance code to the actual distance by possibly
      looking up past distances from the s->dist_rb. */
-  s->distance_context = 0;
   if ((code & ~0xFu) == 0) {
+    s->distance_context = 0;
     s->distance_code = (int)code;
     TakeDistanceFromRingBuffer(s);
     return BROTLI_TRUE;
@@ -1900,6 +1896,7 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
       return BROTLI_FALSE;
     }
   }
+  s->distance_context = 0;
   s->distance_code =
       (int)(b->dist_offset[code] + (bits << s->distance_postfix_bits));
   return BROTLI_TRUE;
@@ -1933,7 +1930,6 @@ static BROTLI_INLINE BROTLI_BOOL ReadCommandInternal(
   v = kCmdLut[cmd_code];
   s->distance_code = v.distance_code;
   s->distance_context = v.context;
-  s->dist_htree_index = s->dist_context_map_slice[s->distance_context];
   *insert_length = v.insert_len_offset;
   if (!safe) {
     if (BROTLI_PREDICT_FALSE(v.insert_len_extra_bits != 0)) {
@@ -2059,19 +2055,16 @@ CommandInner:
   }
   /* Read the literals in the command. */
   if (s->trivial_literal_context) {
-    brotli_reg_t bits;
-    brotli_reg_t value;
-    PreloadSymbol(safe, s->literal_htree, br, &bits, &value);
     if (!safe) {
-      // This is a hottest part of the decode, so we copy the loop below
-      // and optimize it by calculating the number of steps where all checks
-      // evaluate to false (ringbuffer size/block size/input size).
-      // Since all checks are loop invariant, we just need to find
-      // minimal number of iterations for a simple loop, and run
-      // the full version for the remainder.
-      int num_steps = i - 1;
+      /* This is a hottest part of the decode, so we copy the loop below
+         and optimize it by calculating the number of steps where all checks
+         evaluate to false (ringbuffer size/block size/input size).
+         Since all checks are loop invariant, we just need to find
+         minimal number of iterations for a simple loop, and run
+         the full version for the remainder. */
+      int num_steps = i;
       if (num_steps > 0 && ((brotli_reg_t)(num_steps) > s->block_length[0])) {
-        // Safe cast, since block_length < steps
+        /* Safe cast, since block_length < steps. */
         num_steps = (int)s->block_length[0];
       }
       if (s->ringbuffer_size >= pos &&
@@ -2081,13 +2074,12 @@ CommandInner:
       if (num_steps < 0) {
         num_steps = 0;
       }
-      num_steps = BrotliCopyPreloadedSymbolsToU8(s->literal_htree, br, &bits,
-                                                 &value, s->ringbuffer, pos,
-                                                 num_steps);
+      num_steps = BrotliCopySymbolsToU8(
+          s->literal_htree, br, s->ringbuffer, pos, num_steps);
       pos += num_steps;
       s->block_length[0] -= (brotli_reg_t)num_steps;
       i -= num_steps;
-      do {
+      while (BROTLI_PREDICT_FALSE(i != 0)) {
         if (!CheckInputAmount(safe, br)) {
           s->state = BROTLI_STATE_COMMAND_INNER;
           result = BROTLI_DECODER_NEEDS_MORE_INPUT;
@@ -2096,17 +2088,16 @@ CommandInner:
         if (BROTLI_PREDICT_FALSE(s->block_length[0] == 0)) {
           goto NextLiteralBlock;
         }
-        BrotliCopyPreloadedSymbolsToU8(s->literal_htree, br, &bits, &value,
-                                       s->ringbuffer, pos, 1);
+        s->ringbuffer[pos] = (uint8_t)ReadSymbolFast(s->literal_htree, br);
         --s->block_length[0];
         BROTLI_LOG_ARRAY_INDEX(s->ringbuffer, pos);
         ++pos;
+        --i;
         if (BROTLI_PREDICT_FALSE(pos == s->ringbuffer_size)) {
           s->state = BROTLI_STATE_COMMAND_INNER_WRITE;
-          --i;
           goto saveStateAndReturn;
         }
-      } while (--i != 0);
+      }
     } else { /* safe */
       do {
         brotli_reg_t literal;
@@ -2131,7 +2122,42 @@ CommandInner:
   } else {
     uint8_t p1 = s->ringbuffer[(pos - 1) & s->ringbuffer_mask];
     uint8_t p2 = s->ringbuffer[(pos - 2) & s->ringbuffer_mask];
-    do {
+    if (!safe) {
+      int num_steps = i;
+      int64_t avail_bytes = br->guard_in - br->next_in;
+      if ((brotli_reg_t)num_steps > s->block_length[0]) {
+        num_steps = (int)s->block_length[0];
+      }
+      if (s->ringbuffer_size >= pos &&
+          (s->ringbuffer_size - pos) <= num_steps) {
+        num_steps = s->ringbuffer_size - pos - 1;
+      }
+      if (BROTLI_PREDICT_FALSE(avail_bytes < (int64_t)num_steps * 2 + 8)) {
+        int64_t new_lim = (avail_bytes * 8) / 15 - 4;
+        if (new_lim <= num_steps) {
+          num_steps = (int)new_lim;
+        }
+      }
+      if (num_steps > 0) {
+        BrotliBitReader local_br = *br;
+        const uint8_t* BROTLI_RESTRICT context_lookup = s->context_lookup;
+        const uint8_t* BROTLI_RESTRICT context_map_slice = s->context_map_slice;
+        HuffmanCode* const* BROTLI_RESTRICT htrees = s->literal_hgroup.htrees;
+        uint8_t* BROTLI_RESTRICT ringbuffer = s->ringbuffer;
+        int pos_limit = pos + num_steps;
+        s->block_length[0] -= (brotli_reg_t)num_steps;
+        i -= num_steps;
+        for (; pos < pos_limit; ++pos) {
+          uint8_t context = BROTLI_CONTEXT(p1, p2, context_lookup);
+          const HuffmanCode* hc = htrees[context_map_slice[context]];
+          p2 = p1;
+          p1 = (uint8_t)ReadSymbolFast(hc, &local_br);
+          ringbuffer[pos] = p1;
+        }
+        *br = local_br;
+      }
+    }
+    while (BROTLI_PREDICT_FALSE(i != 0)) {
       const HuffmanCode* hc;
       uint8_t context;
       if (!CheckInputAmount(safe, br)) {
@@ -2161,12 +2187,12 @@ CommandInner:
       BROTLI_LOG_UINT(s->context_map_slice[context]);
       BROTLI_LOG_ARRAY_INDEX(s->ringbuffer, pos & s->ringbuffer_mask);
       ++pos;
+      --i;
       if (BROTLI_PREDICT_FALSE(pos == s->ringbuffer_size)) {
         s->state = BROTLI_STATE_COMMAND_INNER_WRITE;
-        --i;
         goto saveStateAndReturn;
       }
-    } while (--i != 0);
+    }
   }
   BROTLI_LOG_UINT(s->meta_block_remaining_len);
   if (BROTLI_PREDICT_FALSE(s->meta_block_remaining_len <= 0)) {
@@ -2349,7 +2375,16 @@ CommandPostDecodeLiterals:
     pos += i;
     if (i > 16) {
       if (i > 32) {
-        memcpy(copy_dst + 16, copy_src + 16, (size_t)(i - 16));
+        if (i <= 48) {
+          memmove16(copy_dst + 16, copy_src + 16);
+          memmove16(copy_dst + i - 16, copy_src + i - 16);
+        } else if (i <= 64) {
+          memmove16(copy_dst + 16, copy_src + 16);
+          memmove16(copy_dst + 32, copy_src + 32);
+          memmove16(copy_dst + i - 16, copy_src + i - 16);
+        } else {
+          memcpy(copy_dst + 16, copy_src + 16, (size_t)(i - 16));
+        }
       } else {
         /* This branch covers about 45% cases.
            Fixed size short copy allows more compiler optimizations. */
