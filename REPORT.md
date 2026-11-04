@@ -5,6 +5,19 @@
 - Upstream base for all branches: `d89c4b1` ("Synchronize BrotliInputStream operations on a mutex like other wrapper/dec classes.")
 - Commit author on every fix: `b84330808 <b84330808@gmail.com>`, no AI / Co-Authored-By trailer.
 
+## Summary
+
+| # | Branch (fork) | SHA | Upstream issue | PR title |
+|---|---|---|---|---|
+| 1 | `csharp-eof-semantics` | `a950c8584854a3c35ca163d12c04e6256187ef6c` | #1339, #899 | csharp: use .NET end-of-stream semantics in the decoder |
+| 2 | `c89-decoder-armv7` | `04a85c9baf061946763b4115ed372375e04dfc16` | #1415 | Keep the decoder C89 compatible, including on ARMv7 |
+| 3 | `go-cbrotli-static-link-order` | `7aabfed80cf5c5f8aa213dbb2a00d4ddd332f0e0` | #1189 | cbrotli: list libbrotlicommon last in the cgo pkg-config directive |
+
+Each branch has one commit on top of upstream `d89c4b1`. The three merge
+together cleanly. Nothing was posted upstream (no PRs, comments or issues).
+No private or security findings: fix 1's hang (#1339) is already public with
+the fix described in the issue; fixes 2 and 3 are build/link bugs.
+
 ## Policy notes
 
 - `CONTRIBUTING.md`: Google Individual CLA required (user has it signed). All
