@@ -315,3 +315,135 @@ qemu-arm.
 
 Fixes #1415
 ```
+
+---
+
+## Fix 3: Go cbrotli fails to link against static libraries (#1189)
+
+- Branch: `go-cbrotli-static-link-order`
+- Commit: `7aabfed80cf5c5f8aa213dbb2a00d4ddd332f0e0`
+- Files: `go/cbrotli/cgo.go`, `.github/workflows/build_test.yml` (new CI step = regression test)
+- Issue: google/brotli#1189 (open since 2024-08-15, 6 comments, no PR).
+  Possibly the same symptom as #1409 (MXE static mingw, same missing
+  symbols), but that report doesn't say how it links, so it isn't claimed.
+
+### Bug
+
+`go/cbrotli/cgo.go` has `#cgo pkg-config: libbrotlicommon libbrotlidec libbrotlienc`
+(added by #1185, merged 2024-11-20). pkg-config prints
+`-lbrotlicommon -lm -lbrotlidec -lbrotlienc`. With static archives the
+linker resolves left to right, so `libbrotlidec.a` / `libbrotlienc.a` can't
+find `_kBrotliContextLookupTable`, `_kBrotliPrefixCodeRanges`,
+`BrotliGetDictionary`, `BrotliSharedDictionary*`, ... (from libbrotlicommon)
+or `log2` (from `-lm`). Any cgo build against static-only brotli (Alpine
+`brotli-static`, `-DBUILD_SHARED_LIBS=OFF` installs, `-extldflags=-static`)
+fails. Fix: `#cgo pkg-config: libbrotlienc libbrotlidec libbrotlicommon`,
+which gives `-lbrotlienc -lbrotlidec -lbrotlicommon -lm`.
+
+The Bazel build (`bazel:go` CI job) doesn't use this directive, and nothing in
+CI tested cbrotli through pkg-config, so the new CI step in the `cmake:static`
+job installs the static libs (reconfiguring `CMAKE_INSTALL_PREFIX` so the
+generated `.pc` files point at that prefix) and runs `go test ./...` in
+`go/cbrotli`. It assumes `go` is on PATH (true for GitHub ubuntu-latest
+images); maintainers may prefer `actions/setup-go`.
+
+The three branches each start from upstream `d89c4b1` and test-merge cleanly
+together (fixes 2 and 3 both edit `build_test.yml`, in different hunks).
+
+### Competing PR search (all states)
+
+Searched `repo:google/brotli is:pr` for: `1189`, `cgo`, `static go`,
+`pkg-config order`, `libbrotlicommon`, `static linking`, `1409`, `mingw static`.
+Only related hits: #1185 (merged, introduced the directive), #1225 (merged,
+dictionary API), #915 (closed, docs). No PR changes the order. `git log` on
+`go/cbrotli/cgo.go` shows no later change.
+
+### Test commands
+
+Mirror of the `cmake:static` job plus the new step (from repo root):
+
+```bash
+cmake -B out . -DBUILD_SHARED_LIBS=OFF -DCMAKE_C_FLAGS=""
+```
+
+```bash
+cmake --build out
+```
+
+```bash
+cmake -B out -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/brotli-static"
+```
+
+```bash
+cmake --install out
+```
+
+```bash
+export PKG_CONFIG_PATH="${RUNNER_TEMP}/brotli-static/lib/pkgconfig"
+```
+
+```bash
+cd go/cbrotli && go test ./...
+```
+
+(Run with a fresh `GOCACHE`: an old cgo cache can hide a changed prefix.)
+Go 1.24.7, pkgconf 1.8.1, gcc 13.3.
+
+### Fail-before (fix reverted, CI step kept)
+
+```
+pkg-config --libs for cgo directive: pkg-config: libbrotlicommon libbrotlidec libbrotlienc
+-L$RUNNER_TEMP/brotli-static/lib -lbrotlicommon -lm -lbrotlidec -lbrotlienc
+# github.com/google/brotli/go/cbrotli.test
+/usr/bin/ld: .../brotli-static/lib/libbrotlidec.a(decode.c.o): in function `DecodeLiteralBlockSwitch':
+decode.c:(.text+0x968): undefined reference to `_kBrotliPrefixCodeRanges'
+/usr/bin/ld: decode.c:(.text+0xa57): undefined reference to `_kBrotliContextLookupTable'
+...
+undefined refs: 65   (log2 x25, _kBrotliContextLookupTable x13, _kBrotliPrefixCodeRanges x11,
+  BrotliTransformDictionaryWord, BrotliDefaultAllocFunc/FreeFunc, BrotliSharedDictionary{Create,Destroy}Instance,
+  BrotliSharedDictionaryAttach, BrotliGetTransforms, BrotliGetDictionary)
+FAIL	github.com/google/brotli/go/cbrotli [build failed]
+exit=1
+```
+
+The issue's own repro (example `main.go` with
+`go build -ldflags "-extldflags='-static'"`) also fails before
+(`undefined reference to BrotliDefaultAllocFunc`, `BrotliGetDictionary`, ...).
+
+### Pass-after
+
+```
+pkg-config --libs for cgo directive: pkg-config: libbrotlienc libbrotlidec libbrotlicommon
+-L$RUNNER_TEMP/brotli-static/lib -lbrotlienc -lbrotlidec -lbrotlicommon -lm
+ok  	github.com/google/brotli/go/cbrotli	0.464s
+```
+
+- Issue repro after: `go build -ldflags "-extldflags='-static'"` succeeds;
+  binary is "statically linked" and round-trips (`ok: 38 -> 42 bytes`).
+- Shared libs still fine: installed `-DBUILD_SHARED_LIBS=ON` build +
+  `go test ./...` → `ok github.com/google/brotli/go/cbrotli 0.481s`.
+- `gofmt -l go/cbrotli` lists only the untouched `synth_test.go` (already
+  unformatted upstream); `cgo.go` is clean.
+
+### PR title (Fix 3)
+
+cbrotli: list libbrotlicommon last in the cgo pkg-config directive
+
+### PR body draft
+
+```
+"#cgo pkg-config: libbrotlicommon libbrotlidec libbrotlienc" makes
+pkg-config emit "-lbrotlicommon -lm -lbrotlidec -lbrotlienc". With static
+libraries the linker resolves archives left to right, so linking cbrotli
+fails with undefined references to _kBrotliContextLookupTable,
+_kBrotliPrefixCodeRanges, BrotliGetDictionary, log2, etc. This lists the
+dependent libraries first, so pkg-config emits
+"-lbrotlienc -lbrotlidec -lbrotlicommon -lm".
+
+The pkg-config path wasn't tested in CI (the Bazel build doesn't use it), so
+the cmake:static job now installs the static libraries and runs the cbrotli
+tests against them. The new step fails without the cgo.go change and passes
+with it. Shared-library builds are unaffected.
+
+Fixes #1189
+```
