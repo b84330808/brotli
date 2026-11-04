@@ -132,7 +132,7 @@ exits 124 after 60 s.
 Passed!  - Failed:     0, Passed:    50, Skipped:     0, Total:    50, Duration: 158 ms - brotlidec.Tests.dll (net8.0)
 ```
 
-### PR title
+### PR title (Fix 1)
 
 csharp: use .NET end-of-stream semantics in the decoder
 
@@ -158,4 +158,160 @@ to -1.
 Added EndOfStreamTest.cs covering all three cases. The truncated-input test
 uses a guard stream so a regression fails instead of hanging CI. All 4 new
 tests fail before the change; dotnet test passes 50/50 after.
+```
+
+---
+
+## Fix 2: decoder C89 compatibility on ARMv7 (#1415)
+
+- Branch: `c89-decoder-armv7`
+- Commit: `04a85c9baf061946763b4115ed372375e04dfc16`
+- Files: `c/dec/decode.c`, `c/common/dictionary.c`, `c/common/static_init.h`,
+  `c/dec/static_init.h`, `.github/workflows/build_test.yml` (new CI check = regression test)
+- Issue: google/brotli#1415 (open since 2026-01-26, 0 comments, no PR).
+
+### Bug
+
+`CONTRIBUTING.md` says C code must be C89 compatible, and upstream merged
+#1444 (Ghostscript's robinwatts, "declare vars before code") for the decoder.
+Two regressions remain in the decoder/common code:
+
+1. On ARMv7 / ARMv8-32, `BROTLI_HUFFMAN_CODE_FAST_LOAD` is enabled and
+   `BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(table)` expands to
+   `uint32_t __fastload_table = (*table)`. `PreloadSymbol` uses it after the
+   `if (safe) { return; }` statement, so `-Werror=declaration-after-statement`
+   builds (Ghostscript) fail on ARMv7 only. Fixed by moving the sequence
+   into an `if (!safe) { ... }` block (same behavior).
+2. C++-style `//` comments in live code: `c/dec/decode.c` (lines 496,
+   2066-2071, 2074), `c/common/dictionary.c:58`, and after `#endif` in
+   `c/common/static_init.h` / `c/dec/static_init.h` (GCC: "extra tokens at
+   end of #endif directive" in C89 mode). Converted to `/* */`. Remaining
+   `//` matches in `c/common/platform.h` and `c/dec/state.h` are inside block
+   comments and are fine.
+
+Out of scope (recorded, not changed): the encoder (`c/enc`) and CLI are not
+C89 clean (mixed declarations in the new Base64 code in
+`backward_references_inc.h`, `quality.h`, `metablock.c`, `brotli.c`; already
+had `for` loop declarations etc. at v1.2.0), so the check covers only
+`c/common` + `c/dec`.
+
+### Competing PR search (all states)
+
+Searched `repo:google/brotli is:pr` for: `1415`, `declaration-after-statement`,
+`PreloadSymbol`, `ARMv7`, `armv7 compile`, `BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD`,
+`fastload`, `C89`, `ghostscript`, `declaration statement`. Results:
+- #1444 (merged 2026-04-14) fixed other decoder C89 issues, not this one.
+- #1608 (open, 2026-11-02, "Optimize Brotli decompression hot loops") is a
+  large perf rewrite of `decode.c` that removes `PreloadSymbol` entirely; it
+  does not mention #1415 or C89. If it lands first this hunk becomes moot;
+  the `//` comment / `#endif` fixes and the CI check still apply. Expect a
+  textual conflict with #1608.
+- Others (#1605, #1607, #1472, #1510, #1463, #1398, #1303, #1157) unrelated.
+
+### Test commands
+
+Reproduce the issue exactly (fails before, passes after):
+
+```bash
+arm-linux-gnueabihf-gcc -march=armv7-a -mfloat-abi=hard -mfpu=neon -O2 -Ic/include -Werror=declaration-after-statement -c -o /dev/null c/dec/decode.c
+```
+
+The new CI step, run locally for both matrix entries it is enabled on
+(`cmake:gcc` CC=gcc, and `cmake:qemu-arm-neon-gcc` CC=arm-linux-gnueabihf-gcc
+C_FLAGS="-march=armv7-a -mfloat-abi=hard -mfpu=neon"):
+
+```bash
+for src in c/common/*.c c/dec/*.c; do
+  ${CC} ${C_FLAGS} -std=c89 -pedantic-errors -Werror \
+    -Wdeclaration-after-statement -Ic/include -c "${src}" -o /dev/null
+done
+```
+
+Full suites (no regressions):
+
+```bash
+cmake -B out . && cmake --build out -j4 && (cd out && ctest -j4)
+```
+
+```bash
+cmake -B out-arm . -DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc -DCMAKE_CXX_COMPILER=arm-linux-gnueabihf-g++ -DCMAKE_C_FLAGS="-march=armv7-a -mfloat-abi=hard -mfpu=neon"
+```
+
+```bash
+cmake --build out-arm -j4 && (cd out-arm && ctest -j4)
+```
+
+(ARM ctest runs the CLI through `qemu-arm` via `BROTLI_WRAPPER`; confirmed
+`BROTLI_HUFFMAN_CODE_FAST_LOAD` is active for that build.)
+
+### Fail-before (code fix reverted, CI check kept)
+
+```
+### CC=gcc C_FLAGS=
+c/common/dictionary.c:58:25: error: C++ style comments are not allowed in ISO C90
+FAILED: c/common/dictionary.c
+c/dec/../common/static_init.h:56:9: error: extra tokens at end of #endif directive [-Wendif-labels]
+c/dec/static_init.h:30:9: error: extra tokens at end of #endif directive [-Wendif-labels]
+c/dec/decode.c:496:5: error: C++ style comments are not allowed in ISO C90
+FAILED: c/dec/decode.c
+FAILED: c/dec/prefix.c
+FAILED: c/dec/static_init.c
+### CC=arm-linux-gnueabihf-gcc C_FLAGS=-march=armv7-a -mfloat-abi=hard -mfpu=neon
+c/common/dictionary.c:58:25: error: C++ style comments are not allowed in ISO C90
+FAILED: c/common/dictionary.c
+c/dec/../common/static_init.h:56:9: error: extra tokens at end of #endif directive [-Wendif-labels]
+c/dec/static_init.h:30:9: error: extra tokens at end of #endif directive [-Wendif-labels]
+c/dec/huffman.h:81:47: error: ISO C90 forbids mixed declarations and code [-Wdeclaration-after-statement]
+c/dec/decode.c:496:5: error: C++ style comments are not allowed in ISO C90
+FAILED: c/dec/decode.c
+FAILED: c/dec/prefix.c
+FAILED: c/dec/static_init.c
+c89check exit=1
+```
+
+Issue command before: `c/dec/huffman.h:81:47: error: ISO C90 forbids mixed
+declarations and code [-Werror=declaration-after-statement]` (in expansion of
+`BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD` at `c/dec/decode.c:446`, function
+`PreloadSymbol`).
+
+### Pass-after
+
+```
+### CC=gcc C_FLAGS=
+### CC=arm-linux-gnueabihf-gcc C_FLAGS=-march=armv7-a -mfloat-abi=hard -mfpu=neon
+c89check exit=0
+issue-1415 flags: OK
+armv8-32 c89: OK                     (arm-linux-gnueabihf-gcc -march=armv8-a ... -std=c89 -pedantic-errors)
+clang -std=c89 -pedantic-errors -Werror on c/common + c/dec: OK
+host ctest:  100% tests passed, 0 tests failed out of 73
+ARMv7 ctest (qemu-arm): 100% tests passed, 0 tests failed out of 73
+```
+
+### PR title (Fix 2)
+
+Keep the decoder C89 compatible, including on ARMv7
+
+### PR body draft
+
+```
+On ARMv7 / ARMv8-32, BROTLI_HUFFMAN_CODE_FAST_LOAD is enabled and
+BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD expands to a variable declaration.
+PreloadSymbol uses it after an early return, so builds with
+-Werror=declaration-after-statement (Ghostscript) fail on ARMv7. This puts
+the fast-load sequence in its own block; behavior is unchanged.
+
+It also replaces the remaining // comments in c/common and c/dec (decode.c,
+dictionary.c, and after #endif in both static_init.h headers), which GCC
+rejects with -std=c89 -pedantic-errors.
+
+To keep this from regressing, CI now compiles c/common and c/dec with
+-std=c89 -pedantic-errors -Werror -Wdeclaration-after-statement on the
+cmake:gcc and cmake:qemu-arm-neon-gcc jobs (the second one covers the ARM
+fast-load path). The encoder is not covered since it is not C89 clean today.
+
+Tested: the check fails before and passes after with gcc and
+arm-linux-gnueabihf-gcc; ctest passes (73/73) on x86-64 and on ARMv7 under
+qemu-arm.
+
+Fixes #1415
 ```
